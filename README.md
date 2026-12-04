@@ -199,7 +199,7 @@ This database contains persistent application data, including accounts, books, s
 - Each account has one active book at a time.
 - Uploading a new book replaces that account's existing book.
 - Reading progress is stored separately for each account.
-- Scanned PDFs require OCR before upload.
+- Scanned PDF pages use browser OCR where selectable text is unavailable.
 - Speech synthesis depends on browser and operating system support.
 - Production deployment requires HTTPS and secure secret management.
 - Keep Node.js and project dependencies updated.
@@ -209,3 +209,45 @@ No web application can guarantee perfect security. Regular updates, secure deplo
 ---
 
 **Margin Reader** — Your personal space to read, listen, and continue where you left off.
+
+## AI 2.0 Features
+
+- PDF, EPUB, TXT, Markdown, and DOCX ingestion.
+- PDF scanned-page OCR with Tesseract.js.
+- Private document and chunk storage in SQLite.
+- Paragraph-aware chunking and duplicate detection by SHA-256.
+- SQLite FTS5 BM25 retrieval restricted to the signed-in user's documents.
+- Optional Ollama embeddings, cosine semantic retrieval, reciprocal-rank fusion, and score-fusion reranking.
+- Optional Ollama integration for grounded generation; no paid API is required.
+- Citation validation and uncited-claim filtering against retrieved passages, plus an honest model-unavailable state.
+- Persistent server-side notes and highlights.
+- Multi-book research, model-grounded summaries/quizzes/flashcards/mind maps, and spaced-repetition reviews.
+- Labeled Recall@K, Precision@K, MRR, nDCG@K, latency and source-citation benchmark runs.
+- Same-question comparisons across installed Ollama models and user-private retrieval trace inspection.
+- Multi-book library switching, settings, and account deletion.
+- Account deletion cascades private application records.
+
+## Optional Local Ollama Setup
+
+Install Ollama, then run a local model:
+
+```powershell
+ollama pull llama3.2
+$env:OLLAMA_URL='http://127.0.0.1:11434'
+$env:OLLAMA_MODEL='llama3.2'
+npm start
+```
+
+For local semantic retrieval, install an Ollama embedding model and configure `OLLAMA_EMBED_MODEL` to its exact installed name. Then sign in, open **AI Lab**, and explicitly select **Embed chunks** for each document. Vectors are tagged by model to prevent incompatible vector comparisons.
+
+Ollama is optional. The reader remains usable without it; generation features report a configuration error rather than inventing answers. Scanned-PDF OCR processes pages in the browser; the first use asks permission to download open-source English language data from jsDelivr. The PDF itself is not sent to that host.
+
+The evaluation demo creates a self-authored greenhouse sample document and exact-phrase benchmark within the signed-in account. Retrieval metrics are calculated from those labels. Model comparison's expected-answer token coverage is a lexical proxy, not a human quality rating. Semantic faithfulness is not claimed as measured.
+
+## Testing
+
+```powershell
+npm run check
+npm test
+npm start
+```

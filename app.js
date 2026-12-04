@@ -4,6 +4,9 @@ const modalBackdrop = document.querySelector('#modalBackdrop');
 const modalBody = document.querySelector('#modalBody');
 const authScreen = document.querySelector('#authScreen');
 let currentBook = null;
+let currentDocumentId = null;
+let ocrWorkerPromise = null;
+let activeOcrPage = 0;
 let readingSegments = [];
 let speechVoices = [];
 let isNarrating = false;
@@ -453,11 +456,13 @@ function ensureHighlightButton() {
 
   btnHighlight.addEventListener('click', () => {
     const groups = captureSelectionHighlight();
+    const selectionText = window.getSelection()?.toString().trim() || '';
     hideHighlightButton();
     if (!groups) return;
     highlights.push(...groups);
     applyHighlights();
     saveHighlights();
+    if (selectionText) api('/api/highlights', { method: 'POST', body: JSON.stringify({ documentId: currentDocumentId, text: selectionText, location: { groups, segmentIndex: progress.segmentIndex } }) }).catch(() => {});
     window.getSelection()?.removeAllRanges();
     toast('Highlight saved.');
   });
@@ -555,6 +560,7 @@ function renderSentenceWords(text) {
 function renderEmpty() {
   cancelNarration();
   currentBook = null;
+  currentDocumentId = null;
   readingSegments = [];
   progress = { segmentIndex: 0, wordOffset: 0, scrollPercent: 0 };
   document.querySelector('#navBookCount').textContent = '0';
@@ -569,6 +575,7 @@ function renderEmpty() {
 function renderBook(book) {
   cancelNarration();
   currentBook = book;
+  currentDocumentId = book.documentId || null;
   loadHighlights();
   progress = { segmentIndex: 0, wordOffset: 0, scrollPercent: 0, ...(book.progress || {}) };
   readingSegments = [];
@@ -630,6 +637,7 @@ function renderBook(book) {
         <p>${escapeHTML(book.author || 'Uploaded book')}</p>
       </div>
       <div class="reader-book-actions">
+        <button class="reader-action" id="askBookBtn">Ask this book</button>
         <button class="reader-action" id="setStartBtn">Set Start Here</button>
         <button class="reader-action" id="downloadPdfBtn">Download PDF</button>
         <button class="reader-action" id="removeBook">Remove</button>
@@ -683,6 +691,7 @@ function renderBook(book) {
   document.querySelector('#downloadAudioBtn').addEventListener('click', downloadFullAudio);
   document.querySelector('#downloadPdfBtn').addEventListener('click', downloadReaderPdf);
   document.querySelector('#setStartBtn').addEventListener('click', setStartFromViewport);
+  document.querySelector('#askBookBtn').addEventListener('click', openBookChat);
 
   document.querySelector('#readerDocument').addEventListener('click', (e) => {
     if (!window.getSelection().isCollapsed) return;
@@ -925,7 +934,7 @@ function openUpload() {
   if (!requireAuth(openUpload)) return;
   if (currentBook && !confirm('This replaces your current book. Continue?')) return;
   cancelNarration();
-  showModal(`<span class="modal-kicker">YOUR PRIVATE LIBRARY</span><h2 id="modalTitle">Choose a book to read.</h2><p>AI Reading keeps one book in your account and lays the whole text out as one continuous reader.</p><label class="upload-zone" id="uploadZone" for="bookFile"><span class="upload-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v14"/><path d="m6 9 6-6 6 6"/><path d="M4 21h16"/></svg></span><strong>Drop a book here or choose a file</strong><span class="upload-support">EPUB, PDF, TXT, or Markdown · up to 14 MB</span><span class="upload-label">Choose file</span><input type="file" id="bookFile" accept=".epub,.pdf,.txt,.md,application/pdf,application/epub+zip,text/plain,text/markdown" /></label><p class="upload-note">Uploading a different book replaces your current book.</p><div id="uploadMessage" class="upload-message" aria-live="polite"></div>`, 'upload-dialog');
+  showModal(`<span class="modal-kicker">YOUR PRIVATE LIBRARY</span><h2 id="modalTitle">Choose a book to read.</h2><p>AI Reading keeps one book in your account and lays the whole text out as one continuous reader.</p><label class="upload-zone" id="uploadZone" for="bookFile"><span class="upload-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v14"/><path d="m6 9 6-6 6 6"/><path d="M4 21h16"/></svg></span><strong>Drop a book here or choose a file</strong><span class="upload-support">EPUB, PDF, TXT, Markdown, or DOCX · up to 14 MB</span><span class="upload-label">Choose file</span><input type="file" id="bookFile" accept=".epub,.pdf,.txt,.md,.docx,application/pdf,application/epub+zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown" /></label><p class="upload-note">Uploading a different book replaces your current book.</p><div id="uploadMessage" class="upload-message" aria-live="polite"></div>`, 'upload-dialog');
   const zone = document.querySelector('#uploadZone');
   const input = document.querySelector('#bookFile');
   input.addEventListener('change', () => { if (input.files[0]) importBook(input.files[0]); });
@@ -945,13 +954,14 @@ async function importBook(file) {
     if (extension === 'txt' || extension === 'md') result = await readTextFile(file);
     else if (extension === 'pdf') result = await readPdf(file);
     else if (extension === 'epub') result = await readEpub(file);
-    else throw new Error('Choose an EPUB, PDF, TXT, or Markdown file.');
+    else if (extension === 'docx') result = await readDocx(file);
+    else throw new Error('Choose an EPUB, PDF, TXT, Markdown, or DOCX file.');
     if (!result.chapters.some(chapter => chapter.text.trim())) throw new Error('No readable text was found in this file.');
     const title = result.title || file.name.replace(/\.[^.]+$/, '');
     const bookData = { title, author: result.author || '', format: extension, chapters: result.chapters };
-    await api('/api/books', { method: 'PUT', body: JSON.stringify(bookData) });
+    const savedBook = await api('/api/books', { method: 'PUT', body: JSON.stringify(bookData) });
     closeModal();
-    renderBook({ ...bookData, progress: { segmentIndex: 0, wordOffset: 0, scrollPercent: 0 } });
+    renderBook({ ...bookData, documentId: savedBook.documentId, progress: { segmentIndex: 0, wordOffset: 0, scrollPercent: 0 } });
     toast('Your book is ready to read');
   } catch (error) { setUploadError(error.message || 'Could not open this book. Please try another file.'); }
 }
@@ -979,6 +989,7 @@ async function readPdf(file) {
   for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
     const page = await pdf.getPage(pageNumber);
     const content = await page.getTextContent();
+    let pageTextWasEmpty = content.items.length === 0;
     let text = '';
     let lastY = null;
     for (const item of content.items) {
@@ -990,9 +1001,55 @@ async function readPdf(file) {
       if (item.hasEOL) text += '\n\n';
       lastY = y;
     }
-    pages.push(text.trim());
+    if (pageTextWasEmpty || text.trim().length < 20) {
+      if (window.Tesseract) {
+        try {
+          const viewport = page.getViewport({ scale: 1.5 });
+          const canvas = document.createElement('canvas');
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+          if (!ocrWorkerPromise) {
+            if (!confirm('This scanned PDF needs local OCR. The browser will download the open-source English language data once from jsDelivr; document pages are processed in your browser and are not uploaded. Continue?')) {
+              throw new Error('OCR was cancelled. This scanned PDF was not imported.');
+            }
+            ocrWorkerPromise = window.Tesseract.createWorker('eng', 1, {
+              workerPath: '/vendor/tesseract.worker.min.js',
+              corePath: '/vendor/tesseract-core',
+              langPath: 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0',
+              workerBlobURL: false,
+              logger: event => {
+                if (event.status === 'recognizing text' && Number.isFinite(event.progress)) {
+                  const status = document.querySelector('#uploadMessage');
+                  if (status) status.textContent = `Reading scanned page ${activeOcrPage}… ${Math.round(event.progress * 100)}%`;
+                }
+              },
+            }).catch(error => {
+              ocrWorkerPromise = null;
+              throw error;
+            });
+          }
+          const worker = await ocrWorkerPromise;
+          activeOcrPage = pageNumber;
+          const ocr = await worker.recognize(canvas);
+          if (ocr.data?.text?.trim()) text = ocr.data.text.trim();
+        } catch (error) {
+          if (error.message?.includes('OCR was cancelled')) throw error;
+          console.warn('[margin] OCR failed for PDF page', pageNumber, error);
+        }
+      }
+    }
+    pages.push({ title: `Page ${pageNumber}`, text: text.trim(), page: pageNumber });
   }
-  return { title: info.info?.Title || '', author: info.info?.Author || '', chapters: [{ title: '', text: pages.join('\n\n') }] };
+  return { title: info.info?.Title || '', author: info.info?.Author || '', chapters: pages.filter(page => page.text) };
+}
+
+async function readDocx(file) {
+  if (!window.mammoth) throw new Error('The DOCX reader could not be loaded. Refresh and try again.');
+  const result = await window.mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() });
+  const text = (result.value || '').replace(/\r\n/g, '\n').trim();
+  if (!text) throw new Error('No readable text was found in this DOCX.');
+  return { title: file.name.replace(/\.[^.]+$/, ''), author: '', chapters: [{ title: '', text }] };
 }
 
 async function readEpub(file) {
@@ -1037,12 +1094,234 @@ async function readEpub(file) {
   return { title: metadataText('title'), author: metadataText('creator'), chapters };
 }
 
-function openNavigation(view) {
+async function openBookChat() {
+  if (!requireAuth(openBookChat) || !currentBook) return toast('Upload a book before asking questions.');
+  const { documents } = await api('/api/documents');
+  const options = documents.map(document => `<option value="${document.id}" ${document.title === currentBook.title ? 'selected' : ''}>${escapeHTML(document.title)}</option>`).join('');
+  showModal(`<span class="modal-kicker">GROUNDED BOOK CHAT</span><h2 id="modalTitle">Ask your books</h2><label for="chatDocs">Sources (select several for cross-book research)</label><select id="chatDocs" multiple size="4">${options}</select><div class="chat-form"><textarea id="chatQuestion" rows="3" placeholder="Ask for an explanation, summary, or source evidence..."></textarea><button class="modal-secondary" id="chatSubmit">Ask</button></div><div id="chatAnswer" class="chat-answer" aria-live="polite"></div>`, 'wide-dialog');
+  document.querySelector('#chatSubmit').addEventListener('click', async () => {
+    const question = document.querySelector('#chatQuestion').value.trim();
+    const output = document.querySelector('#chatAnswer');
+    if (!question) return;
+    output.textContent = 'Retrieving passages and contacting the configured local model…';
+    try {
+      const documentIds = [...document.querySelector('#chatDocs').selectedOptions].map(option => Number(option.value));
+      const result = await api('/api/rag/query', { method: 'POST', body: JSON.stringify({ question, documentIds }) });
+      const citations = (result.citations || []).map(citation => `<li><button class="citation-link" data-document-id="${citation.documentId}" data-title="${escapeHTML(citation.title)}" data-chapter="${escapeHTML(citation.chapter || '')}" data-page="${citation.pageNumber || ''}">[source:${citation.sourceIndex}] ${escapeHTML(citation.title)}${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}${citation.pageNumber ? `, page ${citation.pageNumber}` : ''}</button><p>${escapeHTML(citation.passage)}</p></li>`).join('');
+      output.innerHTML = `<p>${escapeHTML(result.answer)}</p>${result.trace?.uncitedClaimCount ? `<p class="grounding-warning">Grounding check: ${result.trace.uncitedClaimCount} generated statement(s) did not include a citation. Review the sources before relying on them.</p>` : ''}${citations ? `<h3>Sources</h3><ol>${citations}</ol>` : '<p>No validated citation was available.</p>'}`;
+    } catch (error) { output.textContent = error.message; }
+  });
+}
+
+async function openHighlights() {
+  const data = await api('/api/highlights');
+  const list = data.highlights.map(item => `<li><p>${escapeHTML(item.text)}</p><button class="modal-secondary delete-highlight" data-id="${item.id}">Delete</button></li>`).join('');
+  showModal(`<span class="modal-kicker">PERSONAL KNOWLEDGE</span><h2 id="modalTitle">Highlights</h2>${list ? `<ul class="knowledge-list">${list}</ul>` : '<p>No highlights saved yet. Select text in the reader to save one.</p>'}`, 'wide-dialog');
+  document.querySelectorAll('.delete-highlight').forEach(button => button.addEventListener('click', async () => {
+    await api(`/api/highlights/${button.dataset.id}`, { method: 'DELETE' }); openHighlights();
+  }));
+}
+
+async function openNotes() {
+  const data = await api('/api/notes');
+  const list = data.notes.map(item => `<li><strong>${escapeHTML(item.title || 'Untitled note')}</strong><p>${escapeHTML(item.body)}</p><button class="modal-secondary delete-note" data-id="${item.id}">Delete</button></li>`).join('');
+  showModal(`<span class="modal-kicker">PERSONAL KNOWLEDGE</span><h2 id="modalTitle">My notes</h2><div class="chat-form"><input id="noteTitle" placeholder="Note title"><textarea id="noteBody" rows="4" placeholder="Write a note..."></textarea><button class="modal-secondary" id="saveNote">Save note</button></div>${list ? `<ul class="knowledge-list">${list}</ul>` : '<p>No notes yet.</p>'}`, 'wide-dialog');
+  document.querySelector('#saveNote').addEventListener('click', async () => {
+    const title = document.querySelector('#noteTitle').value;
+    const body = document.querySelector('#noteBody').value;
+    if (!body.trim()) return toast('Write something before saving.');
+    await api('/api/notes', { method: 'POST', body: JSON.stringify({ title, body, documentId: currentDocumentId, location: { segmentIndex: progress.segmentIndex } }) }); openNotes();
+  });
+  document.querySelectorAll('.delete-note').forEach(button => button.addEventListener('click', async () => {
+    await api(`/api/notes/${button.dataset.id}`, { method: 'DELETE' }); openNotes();
+  }));
+}
+
+async function openLibrary() {
+  const { documents } = await api('/api/documents');
+  const books = documents.map(document => `<li><div><strong>${escapeHTML(document.title)}</strong><p>${escapeHTML(document.author || 'Uploaded document')} · ${escapeHTML(document.format.toUpperCase())} · ${escapeHTML(document.status)}</p></div><button class="modal-secondary open-library-book" data-id="${document.id}">Open</button></li>`).join('');
+  showModal(`<span class="modal-kicker">MY LIBRARY</span><h2 id="modalTitle">Your indexed books</h2>${books ? `<ul class="knowledge-list">${books}</ul>` : '<p>Your library is empty. Upload a book to start.</p>'}`, 'wide-dialog');
+  document.querySelectorAll('.open-library-book').forEach(button => button.addEventListener('click', async () => {
+    try {
+      const { book } = await api(`/api/documents/${button.dataset.id}/open`, { method: 'POST', body: '{}' });
+      renderBook(book);
+      closeModal();
+      toast(`Opened ${book.title}`);
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function openStudy() {
+  const { documents } = await api('/api/documents');
+  const options = documents.map(document => `<option value="${document.id}" ${currentBook?.title === document.title ? 'selected' : ''}>${escapeHTML(document.title)}</option>`).join('');
+  showModal(`<span class="modal-kicker">STUDY WORKSPACE</span><h2 id="modalTitle">Learn from your sources</h2><label for="studyDocs">Choose source books</label><select id="studyDocs" multiple size="4">${options}</select><input id="studyFocus" placeholder="Optional chapter, topic, or question for focused retrieval"><div class="research-actions"><button class="modal-secondary study-generate" data-kind="summary">Summarize source passages</button><button class="modal-secondary study-generate" data-kind="quiz">Generate quiz</button><button class="modal-secondary study-generate" data-kind="flashcards">Create flashcards</button><button class="modal-secondary study-generate" data-kind="mindmap">Create mind map</button></div><p><small>Generated material covers retrieved passages, not necessarily every page of a selected book.</small></p><div id="studyOutput"></div><button class="modal-secondary" id="showFlashcards">Review saved flashcards</button>`, 'wide-dialog');
+  document.querySelectorAll('.study-generate').forEach(button => button.addEventListener('click', async () => {
+    const output = document.querySelector('#studyOutput');
+    const selectedIds = [...document.querySelector('#studyDocs').selectedOptions].map(option => Number(option.value));
+    output.textContent = `Generating source-grounded ${button.dataset.kind}…`;
+    try {
+      const generated = await api('/api/study/generate', { method: 'POST', body: JSON.stringify({ kind: button.dataset.kind, documentIds: selectedIds, question: document.querySelector('#studyFocus').value.trim() }) });
+      const result = generated.result;
+      let markup = '';
+      if (generated.kind === 'summary') {
+        markup = `<h3>Summary</h3><p>${escapeHTML(result.summary || '')}</p><ul>${(result.keyPoints || []).map(point => `<li>${escapeHTML(point)}</li>`).join('')}</ul>`;
+      } else if (generated.kind === 'quiz') {
+        markup = `<ol>${(result.questions || []).map(item => `<li><strong>${escapeHTML(item.question)}</strong><details><summary>Show answer</summary><p>${escapeHTML(item.answer || '')}</p><p>${escapeHTML(item.explanation || '')}</p></details></li>`).join('')}</ol>`;
+      } else if (generated.kind === 'flashcards') {
+        markup = `<div class="flashcard-grid">${(result.cards || []).map(card => `<article class="flashcard"><strong>${escapeHTML(card.question || '')}</strong><details><summary>Flip to answer</summary><p>${escapeHTML(card.answer || '')}</p></details></article>`).join('')}</div><p>Flashcards were saved to your spaced-repetition deck.</p>`;
+      } else {
+        const nodes = result.nodes || [];
+        const labels = new Map(nodes.map(node => [node.id, node.label]));
+        markup = `<h3>${escapeHTML(result.title || 'Concept map')}</h3><div class="mindmap-nodes">${nodes.map(node => `<div class="mindmap-node">${escapeHTML(node.label || '')}</div>`).join('')}</div><ul>${(result.edges || []).map(edge => `<li>${escapeHTML(labels.get(edge.from) || edge.from)} → ${escapeHTML(labels.get(edge.to) || edge.to)}${edge.label ? `: ${escapeHTML(edge.label)}` : ''}</li>`).join('')}</ul>`;
+      }
+      const sources = (generated.citations || []).map(citation => `<li><strong>[source:${citation.sourceIndex}] ${escapeHTML(citation.title)}</strong>${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}${citation.pageNumber ? `, page ${citation.pageNumber}` : ''}</li>`).join('');
+      output.innerHTML = `${markup}<h3>Grounding sources</h3><ol>${sources}</ol><small>Generated by ${escapeHTML(generated.model)} from ${generated.retrieved} retrieved passages.</small>`;
+    } catch (error) { output.textContent = error.message; }
+  }));
+  document.querySelector('#showFlashcards').addEventListener('click', async () => {
+    const output = document.querySelector('#studyOutput');
+    try {
+      const { items } = await api('/api/study/items');
+      const cards = items.filter(item => item.kind === 'flashcard');
+      output.innerHTML = cards.length ? `<div class="flashcard-grid">${cards.map(item => `<article class="flashcard"><strong>${escapeHTML(item.content.question || '')}</strong><details><summary>Flip to answer</summary><p>${escapeHTML(item.content.answer || '')}</p></details><div class="research-actions">${[1,3,5].map(grade => `<button class="modal-secondary card-grade" data-id="${item.id}" data-grade="${grade}">${grade === 1 ? 'Again' : grade === 3 ? 'Good' : 'Easy'}</button>`).join('')}</div><small>Due ${item.next_review ? new Date(item.next_review).toLocaleDateString() : 'now'} · ${item.repetitions} reviews</small></article>`).join('')}</div>` : '<p>No saved flashcards yet.</p>';
+      output.querySelectorAll('.card-grade').forEach(button => button.addEventListener('click', async () => {
+        await api(`/api/study/items/${button.dataset.id}/review`, { method: 'POST', body: JSON.stringify({ grade: Number(button.dataset.grade) }) });
+        document.querySelector('#showFlashcards').click();
+      }));
+    } catch (error) { output.textContent = error.message; }
+  });
+}
+
+async function openResearch() {
+  const { documents } = await api('/api/documents');
+  const options = documents.map(document => `<option value="${document.id}">${escapeHTML(document.title)}</option>`).join('');
+  showModal(`<span class="modal-kicker">RESEARCH WORKSPACE</span><h2 id="modalTitle">Research across books</h2><label for="researchDocs">Select source books</label><select id="researchDocs" multiple size="4">${options}</select><div class="chat-form"><input id="researchQuery" placeholder="Topic or research question"><div class="research-actions"><button class="modal-secondary" id="researchSubmit">Search passages</button><button class="modal-secondary" id="researchAsk">Compare with AI</button></div></div><div id="researchResults"></div>`, 'wide-dialog');
+  const selectedIds = () => [...document.querySelector('#researchDocs').selectedOptions].map(option => Number(option.value));
+  document.querySelector('#researchSubmit').addEventListener('click', async () => {
+    const query = document.querySelector('#researchQuery').value.trim();
+    const output = document.querySelector('#researchResults');
+    if (!query) return;
+    try {
+      const ids = selectedIds();
+      const queryString = `q=${encodeURIComponent(query)}${ids.length ? `&documentIds=${ids.join(',')}` : ''}`;
+      const data = await api(`/api/search?${queryString}`);
+      output.innerHTML = data.results.length ? `<ul class="knowledge-list">${data.results.map(result => `<li><strong>${escapeHTML(result.title)}${result.chapter ? ` — ${escapeHTML(result.chapter)}` : ''}</strong><p>${escapeHTML(result.text)}</p></li>`).join('')}</ul>` : '<p>No relevant passages found.</p>';
+    } catch (error) { output.textContent = error.message; }
+  });
+  document.querySelector('#researchAsk').addEventListener('click', async () => {
+    const query = document.querySelector('#researchQuery').value.trim();
+    const output = document.querySelector('#researchResults');
+    if (!query) return;
+    output.textContent = 'Retrieving evidence across the selected books…';
+    try {
+      const result = await api('/api/rag/query', { method: 'POST', body: JSON.stringify({ question: query, documentIds: selectedIds() }) });
+      output.innerHTML = `<p>${escapeHTML(result.answer)}</p><ul class="knowledge-list">${(result.citations || []).map(citation => `<li><strong>${escapeHTML(citation.title)}${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}</strong><p>${escapeHTML(citation.passage)}</p></li>`).join('')}</ul>`;
+    } catch (error) { output.textContent = error.message; }
+  });
+}
+
+async function openLab() {
+  const [documentsData, datasetsData, runsData, tracesData, modelsData] = await Promise.all([
+    api('/api/documents'), api('/api/evaluations/datasets'), api('/api/evaluations/runs'),
+    api('/api/rag/traces'), api('/api/models'),
+  ]);
+  const datasetOptions = datasetsData.datasets.map(dataset => `<option value="${dataset.id}">${escapeHTML(dataset.name)} (${dataset.cases.length} cases)</option>`).join('');
+  const modelOptions = (modelsData.models || []).map(model => `<option value="${escapeHTML(model)}">${escapeHTML(model)}</option>`).join('');
+  const latestTraces = tracesData.traces.slice(0, 6).map(item => `<details class="trace-row"><summary>${escapeHTML(item.question)} · ${item.trace.latencyMs} ms · ${escapeHTML(item.trace.model || 'retrieval only')}</summary><p>Retrieval method: ${escapeHTML(item.trace.retrievalMethod || 'BM25')} · Citation coverage: ${item.trace.citationCoverage ?? 'not measured'} · Invalid citation IDs: ${item.trace.invalidCitationCount ?? 'not measured'}</p><ol>${(item.trace.retrieved || []).map(chunk => `<li><strong>${escapeHTML(chunk.title)}${chunk.chapter ? ` — ${escapeHTML(chunk.chapter)}` : ''}</strong> · RRF ${Number(chunk.retrievalScore || 0).toFixed(4)} · rerank ${Number(chunk.rerankScore || 0).toFixed(3)}<p>${escapeHTML(chunk.text)}</p></li>`).join('')}</ol><details><summary>Selected context</summary><pre>${escapeHTML(item.trace.selectedContext || 'No generation context')}</pre></details></details>`).join('');
+  const priorRuns = runsData.runs.map(run => `<li><strong>${escapeHTML(run.name)}</strong> · ${new Date(run.createdAt).toLocaleString()}<p>${escapeHTML(JSON.stringify(run.results.metrics || run.results.models?.map(model => ({ model: model.model, averageLatencyMs: model.averageLatencyMs }))))}</p></li>`).join('');
+  showModal(`<span class="modal-kicker">AI ENGINEERING LAB</span><h2 id="modalTitle">Measure the RAG system</h2>
+    <p>${documentsData.documents.length} indexed document(s). Retrieval: BM25 with configurable Ollama semantic embeddings and score-fusion reranking · Installed local models: ${modelsData.models?.length || 0} · Embedding model: ${escapeHTML(modelsData.embeddingModel || 'not configured')}.</p>
+    <section class="lab-section"><h3>Build semantic vectors</h3><p>Embedding requests are sent only to the configured local Ollama server. This operation is opt-in.</p><ul class="knowledge-list">${documentsData.documents.map(document => `<li>${escapeHTML(document.title)} · ${escapeHTML(document.embedding_model || 'not embedded')} <button class="modal-secondary embed-document" data-id="${document.id}">Embed chunks</button></li>`).join('') || '<li>No indexed documents.</li>'}</ul><div id="embeddingOutput"></div></section>
+    <section class="lab-section"><h3>Labelled evaluation dataset</h3><button class="modal-secondary" id="seedDemo">Load self-authored demo benchmark</button>
+      <div class="chat-form"><input id="datasetName" placeholder="Dataset name"><select id="labelDocs" multiple size="3">${documentsData.documents.map(item => `<option value="${item.id}">${escapeHTML(item.title)}</option>`).join('')}</select>
+      <input id="labelQuestion" placeholder="Question"><input id="labelPhrase" placeholder="Exact supporting phrase from a source"><button class="modal-secondary" id="addEvalCase">Add labeled case</button><div id="evalCases"></div><button class="modal-secondary" id="saveDataset">Save dataset</button></div>
+    </section>
+    <section class="lab-section"><h3>Run retrieval metrics</h3><select id="datasetSelect">${datasetOptions}</select><button class="modal-secondary" id="runEvaluation" ${datasetsData.datasets.length ? '' : 'disabled'}>Run evaluation</button><div id="evalOutput"></div></section>
+    <section class="lab-section"><h3>Compare installed Ollama models</h3><select id="modelSelect" multiple size="4">${modelOptions}</select><button class="modal-secondary" id="compareModels" ${modelsData.models?.length >= 2 && datasetsData.datasets.length ? '' : 'disabled'}>Compare on selected dataset</button><div id="modelOutput"></div></section>
+    <section class="lab-section"><h3>Historical runs</h3><ul class="knowledge-list">${priorRuns || '<li>No evaluation runs yet.</li>'}</ul></section>
+    <section class="lab-section"><h3>Private retrieval traces</h3><p>Shows retrieval inputs, ranked evidence, selected context, validated citation IDs and measured latency. Model hidden reasoning is not recorded.</p>${latestTraces || '<p>No traces yet. Ask a book question to create one.</p>'}</section>`, 'wide-dialog');
+
+  const cases = [];
+  document.querySelectorAll('.embed-document').forEach(button => button.addEventListener('click', async () => {
+    const output = document.querySelector('#embeddingOutput');
+    output.textContent = 'Embedding chunks locally…';
+    try {
+      const result = await api(`/api/documents/${button.dataset.id}/embed`, { method: 'POST', body: '{}' });
+      output.textContent = `${result.embeddedChunks} chunks embedded with ${result.embeddingModel}.`;
+    } catch (error) { output.textContent = error.message; }
+  }));
+  const refreshCases = () => { document.querySelector('#evalCases').innerHTML = cases.map((item, index) => `<p>${index + 1}. ${escapeHTML(item.question)} → ${escapeHTML(item.expectedTexts[0])}</p>`).join(''); };
+  document.querySelector('#addEvalCase').addEventListener('click', () => {
+    const question = document.querySelector('#labelQuestion').value.trim();
+    const expectedText = document.querySelector('#labelPhrase').value.trim();
+    const documentIds = [...document.querySelector('#labelDocs').selectedOptions].map(option => Number(option.value));
+    if (!question || !expectedText) return toast('A question and exact source phrase are required.');
+    cases.push({ question, expectedTexts: [expectedText], documentIds });
+    document.querySelector('#labelQuestion').value = '';
+    document.querySelector('#labelPhrase').value = '';
+    refreshCases();
+  });
+  document.querySelector('#saveDataset').addEventListener('click', async () => {
+    if (!cases.length) return toast('Add at least one labeled case.');
+    try {
+      await api('/api/evaluations/datasets', { method: 'POST', body: JSON.stringify({ name: document.querySelector('#datasetName').value, cases }) });
+      toast('Labeled dataset saved. Reopen AI Lab to run it.');
+    } catch (error) { toast(error.message); }
+  });
+  document.querySelector('#seedDemo').addEventListener('click', async () => {
+    try { await api('/api/evaluations/demo', { method: 'POST', body: '{}' }); openLab(); }
+    catch (error) { toast(error.message); }
+  });
+  document.querySelector('#runEvaluation').addEventListener('click', async () => {
+    const output = document.querySelector('#evalOutput');
+    const datasetId = Number(document.querySelector('#datasetSelect').value);
+    if (!datasetId) return;
+    output.textContent = 'Running labeled retrieval evaluation…';
+    try {
+      const result = await api(`/api/evaluations/datasets/${datasetId}/run`, { method: 'POST', body: JSON.stringify({ k: 5 }) });
+      const metrics = result.metrics;
+      output.innerHTML = `<p>${metrics.labeledCaseCount}/${metrics.caseCount} cases labeled · Recall@5 ${metrics.recallAtK?.toFixed(3) ?? 'N/A'} · Precision@5 ${metrics.precisionAtK?.toFixed(3) ?? 'N/A'} · MRR ${metrics.mrr?.toFixed(3) ?? 'N/A'} · nDCG@5 ${metrics.ndcgAtK?.toFixed(3) ?? 'N/A'} · mean ${metrics.averageRetrievalLatencyMs?.toFixed(1) ?? 'N/A'} ms · p50 ${metrics.p50RetrievalLatencyMs ?? 'N/A'} ms · p95 ${metrics.p95RetrievalLatencyMs ?? 'N/A'} ms.</p><p>Citation accuracy, faithfulness and answer relevance are not measured by this retrieval-only run.</p>`;
+    } catch (error) { output.textContent = error.message; }
+  });
+  document.querySelector('#compareModels').addEventListener('click', async () => {
+    const output = document.querySelector('#modelOutput');
+    const models = [...document.querySelector('#modelSelect').selectedOptions].map(option => option.value);
+    const datasetId = Number(document.querySelector('#datasetSelect').value);
+    output.textContent = 'Running the same labeled questions against each selected model…';
+    try {
+      const result = await api('/api/evaluations/compare-models', { method: 'POST', body: JSON.stringify({ datasetId, models }) });
+      output.innerHTML = `<ul class="knowledge-list">${result.models.map(model => `<li><strong>${escapeHTML(model.model)}</strong><p>Mean latency: ${model.averageLatencyMs.toFixed(1)} ms · Validated citation correctness: ${model.averageCitationCorrectness?.toFixed(3) ?? 'N/A'} · Expected-answer token coverage: ${model.averageExpectedAnswerTokenCoverage?.toFixed(3) ?? 'N/A'}</p></li>`).join('')}</ul><p>${escapeHTML(result.notes)}</p>`;
+    } catch (error) { output.textContent = error.message; }
+  });
+}
+
+async function openSettings() {
+  showModal(`<span class="modal-kicker">SETTINGS</span><h2 id="modalTitle">Reader preferences</h2><div class="chat-form"><label>Theme<select id="themeSetting"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label><button class="modal-secondary" id="saveSettings">Save preferences</button><button class="modal-secondary" id="deleteAccount">Delete account and private data</button></div>`, 'simple-dialog');
+  document.querySelector('#themeSetting').value = localStorage.getItem('margin-theme') || 'system';
+  document.querySelector('#saveSettings').addEventListener('click', () => {
+    const value = document.querySelector('#themeSetting').value;
+    localStorage.setItem('margin-theme', value);
+    document.documentElement.dataset.theme = value;
+    toast('Reader preferences saved.');
+  });
+  document.querySelector('#deleteAccount').addEventListener('click', async () => {
+    if (!confirm('Delete your account, books, notes, highlights, and sessions permanently?')) return;
+    await api('/api/account', { method: 'DELETE' }).catch(() => {});
+    closeModal(); showGuestMode(); renderEmpty(); toast('Account data deleted.');
+  });
+}
+
+async function openNavigation(view) {
   document.querySelectorAll('.primary-nav [data-view]').forEach(link => link.classList.toggle('active', link.dataset.view === view));
   document.querySelector('#pageCrumb').textContent = view === 'library' ? 'My book' : view[0].toUpperCase() + view.slice(1);
-  if (view === 'highlights' || view === 'notes') toast(currentBook ? 'Highlights and notes are coming soon.' : 'Upload a book to begin reading.');
-  if (view === 'settings') toast('Settings are coming soon.');
-  if (view === 'home' || view === 'library') document.querySelector('#librarySection').scrollIntoView({ behavior: 'smooth' });
+  if (view === 'home') document.querySelector('#librarySection').scrollIntoView({ behavior: 'smooth' });
+  if (view === 'library') await openLibrary();
+  if (view === 'highlights') await openHighlights();
+  if (view === 'notes' || view === 'knowledge') await openNotes();
+  if (view === 'study') openStudy();
+  if (view === 'research') await openResearch();
+  if (view === 'lab') await openLab();
+  if (view === 'settings') await openSettings();
   document.querySelector('#sidebar').classList.remove('mobile-open');
 }
 
@@ -1105,8 +1384,8 @@ document.querySelector('#logoutButton').addEventListener('click', async () => {
 });
 
 document.querySelector('#addBookButton').addEventListener('click', openUpload);
-document.querySelector('#upgradeButton').addEventListener('click', () => toast('AI Reading Plus is coming soon.'));
-document.querySelector('.workspace-switch').addEventListener('click', () => toast('Workspace switching is coming soon.'));
+document.querySelector('#upgradeButton').addEventListener('click', () => showModal('<span class="modal-kicker">LOCAL-FIRST AI</span><h2 id="modalTitle">No paid plan required.</h2><p>Core reading, search, notes, highlights, and source-grounded retrieval use free local capabilities. Optional Ollama inference may be configured by the server owner.</p><button class="modal-secondary" id="upgradeDone">Got it</button>', 'simple-dialog'));
+document.querySelector('.workspace-switch').addEventListener('click', () => openNavigation('library'));
 document.querySelector('#closeModal').addEventListener('click', closeModal);
 modalBackdrop.addEventListener('keydown', event => {
   if (event.key !== 'Tab' || !modalBackdrop.classList.contains('open')) return;
@@ -1202,7 +1481,41 @@ searchInput.addEventListener('input', () => {
   }, 150);
 });
 document.querySelector('#helpButton').addEventListener('click', () => showModal('<span class="modal-kicker">A HAND WHEN YOU NEED ONE</span><h2 id="modalTitle">Read the whole book aloud.</h2><p>Choose a voice and speed, then start reading. The current sentence and spoken word are highlighted. Pause or stop whenever you like; your book and progress are private to your account.</p><button class="modal-secondary" id="helpDone">Got it</button>', 'simple-dialog'));
-modalBody.addEventListener('click', event => { if (event.target.closest('#helpDone')) closeModal(); });
+modalBody.addEventListener('click', async event => {
+  if (event.target.closest('#helpDone') || event.target.closest('#upgradeDone')) closeModal();
+  const citation = event.target.closest('.citation-link');
+  if (citation && currentBook) {
+    const citedDocumentId = Number(citation.dataset.documentId);
+    if (Number.isSafeInteger(citedDocumentId) && citedDocumentId !== currentDocumentId) {
+      try {
+        const { book } = await api(`/api/documents/${citedDocumentId}/open`, { method: 'POST', body: '{}' });
+        renderBook(book);
+      } catch (error) {
+        toast(error.message);
+        return;
+      }
+    }
+    const page = Number(citation.dataset.page);
+    const chapter = citation.dataset.chapter;
+    let segmentIndex = -1;
+    if (Number.isSafeInteger(page) && page > 0) {
+      const chapterIndex = currentBook.chapters.findIndex(item => item.page === page);
+      if (chapterIndex >= 0) segmentIndex = readingSegments.findIndex(item => item.chapterIndex === chapterIndex);
+    }
+    if (segmentIndex < 0 && chapter) {
+      const chapterIndex = currentBook.chapters.findIndex(item => item.title === chapter);
+      if (chapterIndex >= 0) segmentIndex = readingSegments.findIndex(item => item.chapterIndex === chapterIndex);
+    }
+    if (segmentIndex >= 0) {
+      closeModal();
+      progress.segmentIndex = segmentIndex;
+      progress.wordOffset = 0;
+      goToPage(Math.floor(segmentIndex / SEGMENTS_PER_PAGE), true);
+      highlightPosition();
+      scrollToCurrentSentence();
+    } else toast('The cited source location is not open in the current book.');
+  }
+});
 window.addEventListener('pagehide', () => {
   if (audioRecorder && audioRecorder.state === 'recording') {
     try { audioRecorder.stop(); } catch { /* page is unloading */ }
@@ -1234,6 +1547,8 @@ async function loadUserBook() {
 }
 
 async function initialize() {
+  const savedTheme = localStorage.getItem('margin-theme');
+  if (savedTheme === 'light' || savedTheme === 'dark') document.documentElement.dataset.theme = savedTheme;
   window.__marginHandle401 = () => {
     stopNarration();
     showGuestMode();

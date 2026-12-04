@@ -12,7 +12,11 @@
           "logo.png",
           "node_modules/jszip/dist/jszip.min.js",
           "node_modules/pdfjs-dist/build/pdf.mjs",
-          "node_modules/pdfjs-dist/build/pdf.worker.min.mjs"
+          "node_modules/pdfjs-dist/build/pdf.worker.min.mjs",
+          "node_modules/mammoth/mammoth.browser.js",
+          "node_modules/tesseract.js/dist/tesseract.min.js",
+          "node_modules/tesseract.js/dist/worker.min.js",
+          "node_modules/tesseract.js-core/**"
         ]
       }
     },
