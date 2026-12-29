@@ -18,7 +18,7 @@ Each user gets a private reading space with one active book at a time. Upload a 
 
 ## Requirements
 
-- Node.js **22.13 or newer**
+- Node.js **22.5 or newer** (uses the built-in `node:sqlite` module — no native compilation needed)
 - npm
 - A modern web browser
 
@@ -226,6 +226,14 @@ No web application can guarantee perfect security. Regular updates, secure deplo
 - Same-question comparisons across installed Ollama models and user-private retrieval trace inspection.
 - Multi-book library switching, settings, and account deletion.
 - Account deletion cascades private application records.
+- **Streaming grounded answers** over Server-Sent Events (`POST /api/rag/stream`): sources appear first, tokens stream live, and the final answer is citation-verified.
+- **Small-to-big retrieval**: matched passages are expanded with their neighbouring chunks for context, while citations still point at the exact matched passage.
+- **Per-user answer cache** with TTL and automatic invalidation when a library changes; keys are user-scoped so answers never cross accounts.
+- **Reading analytics**: time-on-book tracking, active reading days, flashcard load, and an Insights dashboard.
+- **Library export** as portable JSON (metadata, notes, highlights, study items; raw book text excluded).
+- **Document management**: inspect a book's indexing status and delete it with full cascade.
+- **Session management**: list and revoke signed-in sessions; password rotation invalidates other sessions.
+- **Operations**: `GET /api/health` (database probe), request IDs and latency logging, and JSON error responses on every route.
 
 ## Optional Local Ollama Setup
 
@@ -247,7 +255,11 @@ The evaluation demo creates a self-authored greenhouse sample document and exact
 ## Testing
 
 ```powershell
-npm run check
-npm test
+npm run check   # syntax checks
+npm run lint    # ESLint (flat config)
+npm test        # 29 tests: integration, HTTP contract, unit, AI engineering
+npm run smoke   # boots the real server and walks the critical user path
 npm start
 ```
+
+The suite is layered: `tests/unit.test.js` covers chunking, cosine similarity, BM25 ranking, parent-context expansion and percentile maths; `tests/api.test.js` covers the HTTP contract, validation, owner-scoped access and session security; `tests/ai.test.js` covers streaming RAG, citation verification, caching and cross-account isolation against a deterministic mock Ollama; `tests/server.test.js` covers the end-to-end RAG and evaluation flows; `scripts/smoke.js` is a production-like run of the critical path.
