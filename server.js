@@ -1576,6 +1576,52 @@ app.post('/api/reading-session', sameOrigin, progressLimiter, requireUser, (req,
   res.status(201).json({ ok: true });
 });
 
+// Reading heatmap: daily minutes over a rolling window plus streak metrics.
+// Pure function so it can be unit-tested without a database.
+function utcDayKey(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+function buildHeatmap(sessions, now = Date.now(), days = 365) {
+  const minutesByDay = new Map();
+  for (const session of sessions) {
+    const key = utcDayKey(session.created_at);
+    minutesByDay.set(key, (minutesByDay.get(key) || 0) + session.seconds / 60);
+  }
+  const series = [];
+  for (let offset = days - 1; offset >= 0; offset -= 1) {
+    const date = utcDayKey(now - offset * 86400000);
+    series.push({ date, minutes: Math.round((minutesByDay.get(date) || 0) * 10) / 10 });
+  }
+  let longestStreak = 0;
+  let run = 0;
+  for (const day of series) {
+    run = day.minutes > 0 ? run + 1 : 0;
+    longestStreak = Math.max(longestStreak, run);
+  }
+  // A streak stays alive through today if the user has not read yet today.
+  let currentStreak = 0;
+  for (let index = series.length - 1; index >= 0; index -= 1) {
+    if (series[index].minutes > 0) currentStreak += 1;
+    else if (index === series.length - 1) continue;
+    else break;
+  }
+  return {
+    days: series,
+    currentStreak,
+    longestStreak,
+    activeDays: series.filter(day => day.minutes > 0).length,
+    totalMinutes: Math.round(series.reduce((sum, day) => sum + day.minutes, 0) * 10) / 10,
+  };
+}
+
+app.get('/api/insights/heatmap', requireUser, (req, res) => {
+  const now = Date.now();
+  const windowStart = now - 365 * 86400000;
+  const sessions = db.prepare('SELECT created_at, seconds FROM reading_sessions WHERE user_id=? AND created_at>=?')
+    .all(req.user.id, windowStart);
+  res.json(buildHeatmap(sessions, now, 365));
+});
+
 app.get('/api/stats', requireUser, (req, res) => {
   const userId = req.user.id;
   const count = sql => db.prepare(sql).get(userId).value;
@@ -1690,7 +1736,7 @@ app.use((error, req, res, next) => {
 app.locals.db = db;
 app.locals.internals = {
   chunkChapters, cosineSimilarity, documentHash, bm25Search, hybridSearch, attachParentContext,
-  contextForPrompt, percentile, findExpectedChunkIds,
+  contextForPrompt, percentile, findExpectedChunkIds, buildHeatmap, utcDayKey,
 };
 
 if (require.main === module) {

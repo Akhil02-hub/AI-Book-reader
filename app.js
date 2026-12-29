@@ -479,7 +479,22 @@ function ensureHighlightButton() {
     }
   });
 
+  const btnExplain = document.createElement('button');
+  btnExplain.type = 'button';
+  btnExplain.textContent = 'Explain';
+  Object.assign(btnExplain.style, { padding: '6px 10px', borderRadius: '4px', border: 'none', background: 'transparent', color: '#fff', cursor: 'pointer', fontSize: '11px', fontWeight: '600' });
+  btnExplain.addEventListener('mouseenter', () => btnExplain.style.background = 'var(--green-dark)');
+  btnExplain.addEventListener('mouseleave', () => btnExplain.style.background = 'transparent');
+  btnExplain.addEventListener('mousedown', event => event.preventDefault());
+  btnExplain.addEventListener('click', () => {
+    const selectedText = window.getSelection()?.toString().trim() || '';
+    hideHighlightButton();
+    window.getSelection()?.removeAllRanges();
+    if (selectedText) openExplain(selectedText);
+  });
+
   container.appendChild(btnHighlight);
+  container.appendChild(btnExplain);
   container.appendChild(btnStart);
   document.body.appendChild(container);
   highlightContainer = container;
@@ -1225,7 +1240,8 @@ async function openInsights() {
     card(`${stats.flashcardsDue}/${stats.flashcards}`, 'flashcards due'),
     card(`${Math.round(stats.progressPercent)}%`, stats.activeBookTitle ? `progress in ${stats.activeBookTitle}` : 'progress in current book'),
   ].join('');
-  showModal(`<span class="modal-kicker">INSIGHTS</span><h2 id="modalTitle">Your reading at a glance</h2><div class="insight-grid">${cards}</div><div class="chat-form"><button class="modal-secondary" id="exportLibrary">Export library (JSON)</button></div><p class="chat-hint">Export includes your books' metadata, notes, highlights and study items. Raw book text is not included.</p>`, 'wide-dialog');
+  const heatmap = await api('/api/insights/heatmap').then(renderHeatmap).catch(() => '');
+  showModal(`<span class="modal-kicker">INSIGHTS</span><h2 id="modalTitle">Your reading at a glance</h2><div class="insight-grid">${cards}</div>${heatmap}<div class="chat-form"><button class="modal-secondary" id="exportLibrary">Export library (JSON)</button></div><p class="chat-hint">Export includes your books' metadata, notes, highlights and study items. Raw book text is not included.</p>`, 'wide-dialog');
   document.querySelector('#exportLibrary').addEventListener('click', async () => {
     const button = document.querySelector('#exportLibrary');
     button.disabled = true;
@@ -1271,6 +1287,75 @@ async function openNotes() {
   document.querySelectorAll('.delete-note').forEach(button => button.addEventListener('click', async () => {
     await api(`/api/notes/${button.dataset.id}`, { method: 'DELETE' }); openNotes();
   }));
+}
+
+// "Explain selection": grounded explanation of highlighted text, with
+// citations back to the passages it was built from.
+async function openExplain(selectedText) {
+  if (!requireAuth(() => openExplain(selectedText))) return;
+  showModal(`<span class="modal-kicker">EXPLAIN SELECTION</span><h2 id="modalTitle">Explanation</h2><blockquote class="explain-quote">${escapeHTML(selectedText.slice(0, 400))}</blockquote><div id="explainOutput" class="chat-answer" aria-live="polite"><p class="chat-status">Finding supporting passages…</p></div>`, 'wide-dialog');
+  const output = document.querySelector('#explainOutput');
+  try {
+    const documentIds = currentDocumentId ? [currentDocumentId] : [];
+    const result = await api('/api/explain', { method: 'POST', body: JSON.stringify({ text: selectedText, documentIds }) });
+    const citations = (result.citations || []).map(citation => `<li><button class="citation-link" data-document-id="${citation.documentId}" data-title="${escapeHTML(citation.title)}" data-chapter="${escapeHTML(citation.chapter || '')}" data-page="${citation.pageNumber || ''}">[source:${citation.sourceIndex}] ${escapeHTML(citation.title)}${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}</button><p>${escapeHTML(citation.passage)}</p></li>`).join('');
+    output.innerHTML = `<p class="chat-final">${escapeHTML(result.explanation)}</p>${citations ? `<h3>Sources</h3><ol>${citations}</ol>` : ''}`;
+  } catch (error) {
+    output.innerHTML = `<p class="chat-error" role="alert">${escapeHTML(error.message)}</p><p class="chat-hint">Explanations need a local Ollama model. Check OLLAMA_MODEL.</p>`;
+  }
+}
+
+// Reading heatmap: one cell per day for the last year, shaded by minutes read.
+function heatmapLevel(minutes) {
+  if (minutes <= 0) return 0;
+  if (minutes < 10) return 1;
+  if (minutes < 30) return 2;
+  if (minutes < 60) return 3;
+  return 4;
+}
+function renderHeatmap(data) {
+  const cells = data.days.map(day => `<span class="heat-cell level-${heatmapLevel(day.minutes)}" title="${escapeHTML(day.date)}: ${day.minutes} min"></span>`).join('');
+  return `<div class="heatmap-meta"><span><strong>${data.currentStreak}</strong> day current streak</span><span><strong>${data.longestStreak}</strong> day best</span><span><strong>${data.activeDays}</strong> active days this year</span></div><div class="heatmap" role="img" aria-label="Reading activity heatmap for the last 365 days">${cells}</div>`;
+}
+
+// Security settings: list and revoke signed-in sessions, and rotate password.
+async function renderSecuritySection() {
+  const container = document.querySelector('#securitySection');
+  if (!container) return;
+  try {
+    const { sessions } = await api('/api/sessions');
+    const rows = sessions.map(item => `<li><div><strong>${item.current ? 'This device' : 'Other session'}</strong><p>${item.createdAt ? new Date(item.createdAt).toLocaleString() : 'Created earlier'} · ${escapeHTML(item.sid)}…</p></div>${item.current ? '<span class="chat-badge">current</span>' : `<button class="modal-secondary revoke-session" data-sid="${escapeHTML(item.sid)}">Revoke</button>`}</li>`).join('');
+    container.innerHTML = `<h3>Active sessions</h3><ul class="knowledge-list">${rows}</ul>
+      <h3>Change password</h3>
+      <form id="passwordForm" class="chat-form" autocomplete="on">
+        <label>Current password<input type="password" name="currentPassword" autocomplete="current-password" required></label>
+        <label>New password (12+ characters)<input type="password" name="nextPassword" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+        <button class="modal-secondary" type="submit">Update password</button>
+        <p class="chat-hint" id="passwordStatus" role="status"></p>
+      </form>`;
+    container.querySelectorAll('.revoke-session').forEach(button => button.addEventListener('click', async () => {
+      try {
+        await api(`/api/sessions/${button.dataset.sid}`, { method: 'DELETE' });
+        toast('Session revoked.');
+        renderSecuritySection();
+      } catch (error) { toast(error.message); }
+    }));
+    container.querySelector('#passwordForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const status = form.querySelector('#passwordStatus');
+      status.textContent = 'Updating…';
+      try {
+        await api('/api/auth/password', { method: 'POST', body: JSON.stringify({ currentPassword: form.currentPassword.value, nextPassword: form.nextPassword.value }) });
+        form.reset();
+        status.textContent = 'Password updated. Other devices have been signed out.';
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  } catch (error) {
+    container.innerHTML = `<p class="chat-error" role="alert">Could not load security settings: ${escapeHTML(error.message)}</p>`;
+  }
 }
 
 async function openLibrary() {
@@ -1434,6 +1519,8 @@ async function openLab() {
 async function openSettings() {
   showModal(`<span class="modal-kicker">SETTINGS</span><h2 id="modalTitle">Reader preferences</h2><div class="chat-form"><label>Theme<select id="themeSetting"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label><button class="modal-secondary" id="saveSettings">Save preferences</button><button class="modal-secondary" id="deleteAccount">Delete account and private data</button></div>`, 'simple-dialog');
   document.querySelector('#themeSetting').value = localStorage.getItem('margin-theme') || 'system';
+  modalBody.insertAdjacentHTML('beforeend', '<div id="securitySection" class="security-section"></div>');
+  renderSecuritySection();
   document.querySelector('#saveSettings').addEventListener('click', () => {
     const value = document.querySelector('#themeSetting').value;
     localStorage.setItem('margin-theme', value);

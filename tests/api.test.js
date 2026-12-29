@@ -250,6 +250,16 @@ test('cross-origin writes are rejected and malformed bodies return 400', async (
   assert.match(body.error, /valid JSON/);
 });
 
+test('reading heatmap is returned for the signed-in user', async () => {
+  const { cookie } = await login('api-user', 'another-secure-password');
+  const heatmap = await request('/api/insights/heatmap', {}, cookie);
+  assert.equal(heatmap.response.status, 200);
+  assert.equal(heatmap.body.days.length, 365);
+  assert.ok(heatmap.body.currentStreak >= 0);
+  const anon = await request('/api/insights/heatmap');
+  assert.equal(anon.response.status, 401);
+});
+
 test('unknown API routes return a JSON 404', async () => {
   const result = await request('/api/does-not-exist');
   assert.equal(result.response.status, 404);

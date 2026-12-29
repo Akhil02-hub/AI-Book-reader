@@ -16,7 +16,7 @@ const app = require('../server.js');
 const db = app.locals.db;
 const {
   chunkChapters, cosineSimilarity, documentHash, attachParentContext,
-  contextForPrompt, percentile, findExpectedChunkIds, bm25Search,
+  contextForPrompt, percentile, findExpectedChunkIds, bm25Search, buildHeatmap, utcDayKey,
 } = app.locals.internals;
 
 test.after(() => {
@@ -167,4 +167,44 @@ test('findExpectedChunkIds matches substrings and escapes LIKE wildcards', () =>
   assert.equal(wildcard.size, 0, 'LIKE metacharacters must be escaped');
   const scoped = findExpectedChunkIds(userId, { expectedTexts: ['powerhouse'], documentIds: [99999] });
   assert.equal(scoped.size, 0);
+});
+
+test('buildHeatmap aggregates minutes per UTC day and computes streaks', () => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const day = offset => now - offset * 86400000;
+  const sessions = [
+    { created_at: day(0), seconds: 1800 },   // today: 30 min
+    { created_at: day(1), seconds: 600 },    // yesterday: 10 min
+    { created_at: day(2), seconds: 60 },     // two days ago: 1 min
+    { created_at: day(5), seconds: 3600 },   // isolated day five days ago
+    { created_at: day(6), seconds: 60 },
+    { created_at: day(7), seconds: 60 },
+  ];
+  const heatmap = buildHeatmap(sessions, now, 30);
+  assert.equal(heatmap.days.length, 30);
+  assert.equal(heatmap.days.at(-1).date, '2026-12-29');
+  assert.equal(heatmap.days.at(-1).minutes, 30);
+  assert.equal(heatmap.currentStreak, 3);
+  assert.equal(heatmap.longestStreak, 3);
+  assert.equal(heatmap.activeDays, 6);
+  assert.equal(heatmap.totalMinutes, 30 + 10 + 1 + 60 + 1 + 1);
+});
+
+test('buildHeatmap keeps a streak alive through today when today is still empty', () => {
+  const now = Date.UTC(2026, 11, 29, 8, 0, 0);
+  const yesterday = now - 86400000;
+  const heatmap = buildHeatmap([{ created_at: yesterday, seconds: 120 }], now, 10);
+  assert.equal(heatmap.currentStreak, 1);
+  assert.equal(heatmap.days.at(-1).minutes, 0);
+});
+
+test('buildHeatmap is empty for a user with no reading', () => {
+  const heatmap = buildHeatmap([], Date.UTC(2026, 0, 1), 7);
+  assert.equal(heatmap.currentStreak, 0);
+  assert.equal(heatmap.longestStreak, 0);
+  assert.equal(heatmap.totalMinutes, 0);
+});
+
+test('utcDayKey formats timestamps as YYYY-MM-DD', () => {
+  assert.equal(utcDayKey(Date.UTC(2027, 1, 3, 23, 59)), '2027-02-03');
 });

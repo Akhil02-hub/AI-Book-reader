@@ -3782,3 +3782,29 @@ button:disabled { opacity: .6; cursor: progress; }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* ===== v2.1 — explain, heatmap, security settings ====================== */
+.explain-quote {
+    margin: 8px 0 14px; padding: 10px 14px; border-left: 3px solid var(--green);
+    background: var(--surface-sunken); border-radius: 0 10px 10px 0; color: var(--text-muted);
+    font-style: italic;
+}
+.heatmap-meta { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; color: var(--text-muted); margin: 8px 0 10px; }
+.heatmap-meta strong { color: var(--green-dark); font-size: 16px; }
+.heatmap {
+    display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 11px);
+    grid-auto-columns: 11px; gap: 3px; overflow-x: auto; padding-bottom: 6px;
+}
+.heat-cell { border-radius: 3px; background: var(--sage); border: 1px solid var(--border); transition: transform .12s ease; }
+.heat-cell:hover { transform: scale(1.35); }
+.heat-cell.level-1 { background: #c9dccf; }
+.heat-cell.level-2 { background: #9bbfa8; }
+.heat-cell.level-3 { background: #5f8f76; }
+.heat-cell.level-4 { background: var(--green-dark); }
+.security-section { margin-top: 24px; border-top: 1px solid var(--border); padding-top: 12px; }
+.security-section h3 { margin: 16px 0 8px; }
+.security-section input {
+    display: block; width: 100%; margin-top: 4px; padding: 9px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--ink); font: inherit;
+}
+.security-section input:focus-visible { outline: 3px solid color-mix(in srgb, var(--focus) 45%, transparent); outline-offset: 1px; }
