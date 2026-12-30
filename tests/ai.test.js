@@ -150,3 +150,30 @@ test('empty questions and unauthenticated streams are rejected before streaming 
   const empty = await call('/api/rag/stream', { method: 'POST', body: JSON.stringify({ question: '  ' }) }, '');
   assert.equal(empty.response.status, 401);
 });
+
+test('streaming explain returns citation-verified explanations and caches them per user', async () => {
+  const { cookie, documentId } = await setup('explain-user', CHAPTERS);
+  mockReply = 'Water is split to release oxygen [source:1]. This is an unsourced guess.';
+  const body = JSON.stringify({ text: 'Water is split', documentIds: [documentId] });
+  const before = generateCalls;
+  const first = parseSse((await call('/api/explain/stream', { method: 'POST', body }, cookie)).text);
+  assert.equal(first[0].event, 'sources');
+  assert.ok(first.filter(e => e.event === 'token').length > 1, 'explanation must stream');
+  const done = first.at(-1).data;
+  assert.equal(done.status, 'answered');
+  assert.equal(done.explanation, 'Water is split to release oxygen [source:1].');
+  assert.equal(done.citations[0].documentId, documentId);
+  assert.doesNotMatch(done.explanation, /unsourced/);
+
+  const second = parseSse((await call('/api/explain/stream', { method: 'POST', body }, cookie)).text).at(-1).data;
+  assert.equal(second.cached, true);
+  assert.equal(generateCalls - before, 1, 'second explain must be served from cache');
+});
+
+test('streaming explain rejects empty selections and unauthenticated callers', async () => {
+  const anon = await call('/api/explain/stream', { method: 'POST', body: JSON.stringify({ text: 'x' }) }, '');
+  assert.equal(anon.response.status, 401);
+  const { cookie } = await setup('explain-empty', CHAPTERS);
+  const empty = await call('/api/explain/stream', { method: 'POST', body: JSON.stringify({ text: '   ' }) }, cookie);
+  assert.equal(empty.response.status, 400);
+});

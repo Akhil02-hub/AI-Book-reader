@@ -259,7 +259,10 @@ npm run check   # syntax checks
 npm run lint    # ESLint (flat config)
 npm test        # 29 tests: integration, HTTP contract, unit, AI engineering
 npm run smoke   # boots the real server and walks the critical user path
+npm run test:e2e # drives the real UI in headless Chrome (set CHROME_PATH)
 npm start
 ```
+
+Browser tests register a reader, upload a book, select text to explain it, stream a chat answer, check the heatmap and security settings, and check the phone layout. They need a Chrome or Chromium binary: set `CHROME_PATH=/path/to/chrome`. Without it the suite is skipped with a message.
 
 The suite is layered: `tests/unit.test.js` covers chunking, cosine similarity, BM25 ranking, parent-context expansion and percentile maths; `tests/api.test.js` covers the HTTP contract, validation, owner-scoped access and session security; `tests/ai.test.js` covers streaming RAG, citation verification, caching and cross-account isolation against a deterministic mock Ollama; `tests/server.test.js` covers the end-to-end RAG and evaluation flows; `scripts/smoke.js` is a production-like run of the critical path.

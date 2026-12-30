@@ -1114,12 +1114,12 @@ async function readEpub(file) {
 // Consumes the /api/rag/stream Server-Sent Events feed. Each frame is
 // dispatched to a handler so the UI can render sources first, then tokens as
 // they arrive, and finally the citation-verified answer.
-async function streamGroundedAnswer(question, documentIds, handlers) {
-  const response = await fetch('/api/rag/stream', {
+async function streamGroundedAnswer(url, payload, handlers) {
+  const response = await fetch(url, {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question, documentIds }),
+    body: JSON.stringify(payload),
   });
   if (!response.ok || !response.body) {
     const failure = await response.json().catch(() => ({}));
@@ -1173,7 +1173,7 @@ async function openBookChat() {
     live.className = 'chat-live';
     let streamText = null;
     try {
-      const done = await streamGroundedAnswer(question, documentIds, {
+      const done = await streamGroundedAnswer('/api/rag/stream', { question, documentIds }, {
         onSources: sources => {
           output.innerHTML = `<p class="chat-status">${sources.length} passage(s) retrieved. Generating a grounded answer…</p>`;
           output.appendChild(live);
@@ -1295,11 +1295,24 @@ async function openExplain(selectedText) {
   if (!requireAuth(() => openExplain(selectedText))) return;
   showModal(`<span class="modal-kicker">EXPLAIN SELECTION</span><h2 id="modalTitle">Explanation</h2><blockquote class="explain-quote">${escapeHTML(selectedText.slice(0, 400))}</blockquote><div id="explainOutput" class="chat-answer" aria-live="polite"><p class="chat-status">Finding supporting passages…</p></div>`, 'wide-dialog');
   const output = document.querySelector('#explainOutput');
+  const documentIds = currentDocumentId ? [currentDocumentId] : [];
+  let streamed = '';
+  let streamText = null;
   try {
-    const documentIds = currentDocumentId ? [currentDocumentId] : [];
-    const result = await api('/api/explain', { method: 'POST', body: JSON.stringify({ text: selectedText, documentIds }) });
-    const citations = (result.citations || []).map(citation => `<li><button class="citation-link" data-document-id="${citation.documentId}" data-title="${escapeHTML(citation.title)}" data-chapter="${escapeHTML(citation.chapter || '')}" data-page="${citation.pageNumber || ''}">[source:${citation.sourceIndex}] ${escapeHTML(citation.title)}${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}</button><p>${escapeHTML(citation.passage)}</p></li>`).join('');
-    output.innerHTML = `<p class="chat-final">${escapeHTML(result.explanation)}</p>${citations ? `<h3>Sources</h3><ol>${citations}</ol>` : ''}`;
+    const done = await streamGroundedAnswer('/api/explain/stream', { text: selectedText, documentIds }, {
+      onSources: sources => {
+        output.innerHTML = `<p class="chat-status">${sources.length} passage(s) found. Explaining…</p><div class="chat-live"></div>`;
+        streamText = document.createElement('p');
+        streamText.className = 'chat-stream';
+        output.querySelector('.chat-live').appendChild(streamText);
+      },
+      onToken: text => {
+        streamed += text;
+        if (streamText) streamText.textContent = streamed;
+      },
+    });
+    const citations = (done.citations || []).map(citation => `<li><button class="citation-link" data-document-id="${citation.documentId}" data-title="${escapeHTML(citation.title)}" data-chapter="${escapeHTML(citation.chapter || '')}" data-page="${citation.pageNumber || ''}">[source:${citation.sourceIndex}] ${escapeHTML(citation.title)}${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}</button><p>${escapeHTML(citation.passage)}</p></li>`).join('');
+    output.innerHTML = `${done.cached ? '<div class="chat-badges"><span class="chat-badge">cached</span></div>' : ''}<p class="chat-final">${escapeHTML(done.explanation || '')}</p>${citations ? `<h3>Sources</h3><ol>${citations}</ol>` : ''}`;
   } catch (error) {
     output.innerHTML = `<p class="chat-error" role="alert">${escapeHTML(error.message)}</p><p class="chat-hint">Explanations need a local Ollama model. Check OLLAMA_MODEL.</p>`;
   }
@@ -1669,7 +1682,8 @@ document.addEventListener('selectionchange', () => {
 });
 
 document.addEventListener('mouseup', (e) => {
-  if (e.target.closest('#readerDocument')) {
+  // Events can target the document itself (no closest()), so guard the element check.
+  if (e.target instanceof Element && e.target.closest('#readerDocument')) {
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) {
       const range = selection.getRangeAt(0);

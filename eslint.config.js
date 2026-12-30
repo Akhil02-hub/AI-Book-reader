@@ -32,6 +32,16 @@ module.exports = [
     },
   },
   {
+    // Browser-side callbacks passed to page.evaluate() run in Chrome, not Node.
+    files: ['tests/e2e/**/*.js'],
+    languageOptions: {
+      globals: {
+        document: 'readonly', window: 'readonly', MouseEvent: 'readonly', NodeFilter: 'readonly',
+        Element: 'readonly',
+      },
+    },
+  },
+  {
     files: ['**/*.js'],
     ignores: ['app.js'],
     languageOptions: {
