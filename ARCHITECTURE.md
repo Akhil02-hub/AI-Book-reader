@@ -20,3 +20,17 @@ AI Book Reader is an Express application with static assets and SQLite persisten
 4. A deterministic normalized score-fusion pass reranks candidates.
 5. RAG sends retrieved passages plus a grounded prompt to Ollama when configured.
 6. Citation indices and per-sentence citation coverage are checked against retrieved passages before the response reaches the UI.
+
+## AI engineering layer
+
+- **Hybrid retrieval**: FTS5 BM25 (user-scoped) fused with optional embedding cosine similarity via reciprocal-rank fusion, then a deterministic score-fusion rerank.
+- **Small-to-big context**: each ranked chunk is expanded with its immediate neighbours (character-capped) before prompting; citations keep pointing at the exact matched chunk.
+- **Streaming generation**: `/api/rag/stream` emits typed SSE events (`sources`, `token`, `done`, `error`). Upstream generation is aborted if the client disconnects.
+- **Citation verification**: only sentences whose every `[source:N]` resolves to a retrieved passage are returned; coverage and uncited-claim counts are recorded in the trace. Unverifiable answers abstain rather than being presented as fact.
+- **Caching**: a bounded TTL cache keyed by user, model, document set and question. Entries are invalidated when that user's library changes.
+- **Observability**: every answer writes a retrieval trace (inputs, ranked evidence, latency, citation coverage) visible only to its owner.
+
+## Quality gates
+
+Unit, HTTP-contract, AI-engineering and end-to-end smoke suites run on `node:test` with no external services; the Ollama dependency is replaced by a deterministic mock in tests.
+

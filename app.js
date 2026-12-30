@@ -479,7 +479,22 @@ function ensureHighlightButton() {
     }
   });
 
+  const btnExplain = document.createElement('button');
+  btnExplain.type = 'button';
+  btnExplain.textContent = 'Explain';
+  Object.assign(btnExplain.style, { padding: '6px 10px', borderRadius: '4px', border: 'none', background: 'transparent', color: '#fff', cursor: 'pointer', fontSize: '11px', fontWeight: '600' });
+  btnExplain.addEventListener('mouseenter', () => btnExplain.style.background = 'var(--green-dark)');
+  btnExplain.addEventListener('mouseleave', () => btnExplain.style.background = 'transparent');
+  btnExplain.addEventListener('mousedown', event => event.preventDefault());
+  btnExplain.addEventListener('click', () => {
+    const selectedText = window.getSelection()?.toString().trim() || '';
+    hideHighlightButton();
+    window.getSelection()?.removeAllRanges();
+    if (selectedText) openExplain(selectedText);
+  });
+
   container.appendChild(btnHighlight);
+  container.appendChild(btnExplain);
   container.appendChild(btnStart);
   document.body.appendChild(container);
   highlightContainer = container;
@@ -559,6 +574,7 @@ function renderSentenceWords(text) {
 
 function renderEmpty() {
   cancelNarration();
+  stopReadingTimer();
   currentBook = null;
   currentDocumentId = null;
   readingSegments = [];
@@ -576,6 +592,7 @@ function renderBook(book) {
   cancelNarration();
   currentBook = book;
   currentDocumentId = book.documentId || null;
+  if (currentDocumentId) startReadingTimer(); else stopReadingTimer();
   loadHighlights();
   progress = { segmentIndex: 0, wordOffset: 0, scrollPercent: 0, ...(book.progress || {}) };
   readingSegments = [];
@@ -1094,22 +1111,157 @@ async function readEpub(file) {
   return { title: metadataText('title'), author: metadataText('creator'), chapters };
 }
 
+// Consumes the /api/rag/stream Server-Sent Events feed. Each frame is
+// dispatched to a handler so the UI can render sources first, then tokens as
+// they arrive, and finally the citation-verified answer.
+async function streamGroundedAnswer(url, payload, handlers) {
+  const response = await fetch(url, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok || !response.body) {
+    const failure = await response.json().catch(() => ({}));
+    const error = new Error(failure.error || 'The assistant could not answer right now.');
+    error.status = response.status;
+    throw error;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalPayload = null;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary;
+    while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      const event = /^event: (.+)$/m.exec(frame)?.[1];
+      const data = /^data: (.+)$/m.exec(frame)?.[1];
+      if (!event || !data) continue;
+      const payload = JSON.parse(data);
+      if (event === 'sources') handlers.onSources?.(payload.sources);
+      if (event === 'token') handlers.onToken?.(payload.text);
+      if (event === 'error') throw new Error(payload.error);
+      if (event === 'done') { finalPayload = payload; handlers.onDone?.(payload); }
+    }
+  }
+  if (!finalPayload) throw new Error('The connection closed before the answer finished.');
+  return finalPayload;
+}
+
 async function openBookChat() {
   if (!requireAuth(openBookChat) || !currentBook) return toast('Upload a book before asking questions.');
   const { documents } = await api('/api/documents');
   const options = documents.map(document => `<option value="${document.id}" ${document.title === currentBook.title ? 'selected' : ''}>${escapeHTML(document.title)}</option>`).join('');
-  showModal(`<span class="modal-kicker">GROUNDED BOOK CHAT</span><h2 id="modalTitle">Ask your books</h2><label for="chatDocs">Sources (select several for cross-book research)</label><select id="chatDocs" multiple size="4">${options}</select><div class="chat-form"><textarea id="chatQuestion" rows="3" placeholder="Ask for an explanation, summary, or source evidence..."></textarea><button class="modal-secondary" id="chatSubmit">Ask</button></div><div id="chatAnswer" class="chat-answer" aria-live="polite"></div>`, 'wide-dialog');
-  document.querySelector('#chatSubmit').addEventListener('click', async () => {
+  showModal(`<span class="modal-kicker">GROUNDED BOOK CHAT</span><h2 id="modalTitle">Ask your books</h2><label for="chatDocs">Sources (select several for cross-book research)</label><select id="chatDocs" multiple size="4">${options}</select><div class="chat-form"><textarea id="chatQuestion" rows="3" placeholder="Ask for an explanation, summary, or source evidence… (Ctrl+Enter to send)"></textarea><button class="modal-secondary" id="chatSubmit">Ask</button></div><div id="chatAnswer" class="chat-answer" aria-live="polite"></div>`, 'wide-dialog');
+  const submit = async () => {
     const question = document.querySelector('#chatQuestion').value.trim();
     const output = document.querySelector('#chatAnswer');
-    if (!question) return;
-    output.textContent = 'Retrieving passages and contacting the configured local model…';
+    const button = document.querySelector('#chatSubmit');
+    if (!question) return toast('Type a question first.');
+    const documentIds = [...document.querySelector('#chatDocs').selectedOptions].map(option => Number(option.value));
+    if (!documentIds.length) return toast('Select at least one source book.');
+    button.disabled = true;
+    button.textContent = 'Thinking…';
+    output.innerHTML = '<p class="chat-status">Retrieving passages…</p>';
+    let streamed = '';
+    const live = document.createElement('div');
+    live.className = 'chat-live';
+    let streamText = null;
     try {
-      const documentIds = [...document.querySelector('#chatDocs').selectedOptions].map(option => Number(option.value));
-      const result = await api('/api/rag/query', { method: 'POST', body: JSON.stringify({ question, documentIds }) });
-      const citations = (result.citations || []).map(citation => `<li><button class="citation-link" data-document-id="${citation.documentId}" data-title="${escapeHTML(citation.title)}" data-chapter="${escapeHTML(citation.chapter || '')}" data-page="${citation.pageNumber || ''}">[source:${citation.sourceIndex}] ${escapeHTML(citation.title)}${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}${citation.pageNumber ? `, page ${citation.pageNumber}` : ''}</button><p>${escapeHTML(citation.passage)}</p></li>`).join('');
-      output.innerHTML = `<p>${escapeHTML(result.answer)}</p>${result.trace?.uncitedClaimCount ? `<p class="grounding-warning">Grounding check: ${result.trace.uncitedClaimCount} generated statement(s) did not include a citation. Review the sources before relying on them.</p>` : ''}${citations ? `<h3>Sources</h3><ol>${citations}</ol>` : '<p>No validated citation was available.</p>'}`;
-    } catch (error) { output.textContent = error.message; }
+      const done = await streamGroundedAnswer('/api/rag/stream', { question, documentIds }, {
+        onSources: sources => {
+          output.innerHTML = `<p class="chat-status">${sources.length} passage(s) retrieved. Generating a grounded answer…</p>`;
+          output.appendChild(live);
+          streamText = document.createElement('p');
+          streamText.className = 'chat-stream';
+          live.appendChild(streamText);
+        },
+        onToken: text => {
+          streamed += text;
+          if (streamText) streamText.textContent = streamed;
+        },
+      });
+      output.innerHTML = renderGroundedAnswer(done);
+    } catch (error) {
+      output.innerHTML = `<p class="chat-error" role="alert">${escapeHTML(error.message)}</p><p class="chat-hint">Check that Ollama is running locally and that OLLAMA_MODEL is installed.</p>`;
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Ask';
+    }
+  };
+  document.querySelector('#chatSubmit').addEventListener('click', submit);
+  document.querySelector('#chatQuestion').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); submit(); }
+  });
+  document.querySelector('#chatQuestion').focus();
+}
+
+function renderGroundedAnswer(done) {
+  const citations = (done.citations || []).map(citation => `<li><button class="citation-link" data-document-id="${citation.documentId}" data-title="${escapeHTML(citation.title)}" data-chapter="${escapeHTML(citation.chapter || '')}" data-page="${citation.pageNumber || ''}">[source:${citation.sourceIndex}] ${escapeHTML(citation.title)}${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}${citation.pageNumber ? `, page ${citation.pageNumber}` : ''}</button><p>${escapeHTML(citation.passage)}</p></li>`).join('');
+  const badges = [
+    done.cached ? '<span class="chat-badge">cached</span>' : '',
+    done.trace?.latencyMs != null ? `<span class="chat-badge">${Math.round(done.trace.latencyMs)} ms</span>` : '',
+    done.trace?.citationCoverage != null ? `<span class="chat-badge">${Math.round(done.trace.citationCoverage * 100)}% cited</span>` : '',
+  ].join('');
+  const warning = done.trace?.uncitedClaimCount ? `<p class="grounding-warning">Grounding check: ${done.trace.uncitedClaimCount} generated statement(s) lacked a valid citation and were removed. Review the sources before relying on them.</p>` : '';
+  return `<div class="chat-badges">${badges}</div><p class="chat-final">${escapeHTML(done.answer)}</p>${warning}${citations ? `<h3>Sources</h3><ol>${citations}</ol>` : '<p>No validated citation was available.</p>'}`;
+}
+
+// Reading-time tracking: while a book is open and the tab is visible, report
+// 30-second slices. The server validates and aggregates them into the stats.
+let readingTimer = null;
+function startReadingTimer() {
+  stopReadingTimer();
+  readingTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible' || !currentDocumentId) return;
+    api('/api/reading-session', { method: 'POST', body: JSON.stringify({ documentId: currentDocumentId, seconds: 30 }) }).catch(() => {});
+  }, 30000);
+}
+function stopReadingTimer() {
+  if (readingTimer) clearInterval(readingTimer);
+  readingTimer = null;
+}
+
+async function openInsights() {
+  if (!requireAuth(openInsights)) return;
+  const { stats } = await api('/api/stats');
+  const minutes = Math.round(stats.readingSeconds / 60);
+  const card = (value, label) => `<div class="insight-card"><strong>${escapeHTML(String(value))}</strong><span>${escapeHTML(label)}</span></div>`;
+  const cards = [
+    card(stats.documents, 'books indexed'),
+    card(stats.chunks, 'passages searchable'),
+    card(minutes >= 60 ? `${(minutes / 60).toFixed(1)} h` : `${minutes} min`, 'reading time'),
+    card(stats.activeDays, 'active reading days'),
+    card(`${stats.flashcardsDue}/${stats.flashcards}`, 'flashcards due'),
+    card(`${Math.round(stats.progressPercent)}%`, stats.activeBookTitle ? `progress in ${stats.activeBookTitle}` : 'progress in current book'),
+  ].join('');
+  const heatmap = await api('/api/insights/heatmap').then(renderHeatmap).catch(() => '');
+  showModal(`<span class="modal-kicker">INSIGHTS</span><h2 id="modalTitle">Your reading at a glance</h2><div class="insight-grid">${cards}</div>${heatmap}<div class="chat-form"><button class="modal-secondary" id="exportLibrary">Export library (JSON)</button></div><p class="chat-hint">Export includes your books' metadata, notes, highlights and study items. Raw book text is not included.</p>`, 'wide-dialog');
+  document.querySelector('#exportLibrary').addEventListener('click', async () => {
+    const button = document.querySelector('#exportLibrary');
+    button.disabled = true;
+    try {
+      const data = await api('/api/export');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `margin-export-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      toast('Library exported.');
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
   });
 }
 
@@ -1135,6 +1287,88 @@ async function openNotes() {
   document.querySelectorAll('.delete-note').forEach(button => button.addEventListener('click', async () => {
     await api(`/api/notes/${button.dataset.id}`, { method: 'DELETE' }); openNotes();
   }));
+}
+
+// "Explain selection": grounded explanation of highlighted text, with
+// citations back to the passages it was built from.
+async function openExplain(selectedText) {
+  if (!requireAuth(() => openExplain(selectedText))) return;
+  showModal(`<span class="modal-kicker">EXPLAIN SELECTION</span><h2 id="modalTitle">Explanation</h2><blockquote class="explain-quote">${escapeHTML(selectedText.slice(0, 400))}</blockquote><div id="explainOutput" class="chat-answer" aria-live="polite"><p class="chat-status">Finding supporting passages…</p></div>`, 'wide-dialog');
+  const output = document.querySelector('#explainOutput');
+  const documentIds = currentDocumentId ? [currentDocumentId] : [];
+  let streamed = '';
+  let streamText = null;
+  try {
+    const done = await streamGroundedAnswer('/api/explain/stream', { text: selectedText, documentIds }, {
+      onSources: sources => {
+        output.innerHTML = `<p class="chat-status">${sources.length} passage(s) found. Explaining…</p><div class="chat-live"></div>`;
+        streamText = document.createElement('p');
+        streamText.className = 'chat-stream';
+        output.querySelector('.chat-live').appendChild(streamText);
+      },
+      onToken: text => {
+        streamed += text;
+        if (streamText) streamText.textContent = streamed;
+      },
+    });
+    const citations = (done.citations || []).map(citation => `<li><button class="citation-link" data-document-id="${citation.documentId}" data-title="${escapeHTML(citation.title)}" data-chapter="${escapeHTML(citation.chapter || '')}" data-page="${citation.pageNumber || ''}">[source:${citation.sourceIndex}] ${escapeHTML(citation.title)}${citation.chapter ? ` — ${escapeHTML(citation.chapter)}` : ''}</button><p>${escapeHTML(citation.passage)}</p></li>`).join('');
+    output.innerHTML = `${done.cached ? '<div class="chat-badges"><span class="chat-badge">cached</span></div>' : ''}<p class="chat-final">${escapeHTML(done.explanation || '')}</p>${citations ? `<h3>Sources</h3><ol>${citations}</ol>` : ''}`;
+  } catch (error) {
+    output.innerHTML = `<p class="chat-error" role="alert">${escapeHTML(error.message)}</p><p class="chat-hint">Explanations need a local Ollama model. Check OLLAMA_MODEL.</p>`;
+  }
+}
+
+// Reading heatmap: one cell per day for the last year, shaded by minutes read.
+function heatmapLevel(minutes) {
+  if (minutes <= 0) return 0;
+  if (minutes < 10) return 1;
+  if (minutes < 30) return 2;
+  if (minutes < 60) return 3;
+  return 4;
+}
+function renderHeatmap(data) {
+  const cells = data.days.map(day => `<span class="heat-cell level-${heatmapLevel(day.minutes)}" title="${escapeHTML(day.date)}: ${day.minutes} min"></span>`).join('');
+  return `<div class="heatmap-meta"><span><strong>${data.currentStreak}</strong> day current streak</span><span><strong>${data.longestStreak}</strong> day best</span><span><strong>${data.activeDays}</strong> active days this year</span></div><div class="heatmap" role="img" aria-label="Reading activity heatmap for the last 365 days">${cells}</div>`;
+}
+
+// Security settings: list and revoke signed-in sessions, and rotate password.
+async function renderSecuritySection() {
+  const container = document.querySelector('#securitySection');
+  if (!container) return;
+  try {
+    const { sessions } = await api('/api/sessions');
+    const rows = sessions.map(item => `<li><div><strong>${item.current ? 'This device' : 'Other session'}</strong><p>${item.createdAt ? new Date(item.createdAt).toLocaleString() : 'Created earlier'} · ${escapeHTML(item.sid)}…</p></div>${item.current ? '<span class="chat-badge">current</span>' : `<button class="modal-secondary revoke-session" data-sid="${escapeHTML(item.sid)}">Revoke</button>`}</li>`).join('');
+    container.innerHTML = `<h3>Active sessions</h3><ul class="knowledge-list">${rows}</ul>
+      <h3>Change password</h3>
+      <form id="passwordForm" class="chat-form" autocomplete="on">
+        <label>Current password<input type="password" name="currentPassword" autocomplete="current-password" required></label>
+        <label>New password (12+ characters)<input type="password" name="nextPassword" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+        <button class="modal-secondary" type="submit">Update password</button>
+        <p class="chat-hint" id="passwordStatus" role="status"></p>
+      </form>`;
+    container.querySelectorAll('.revoke-session').forEach(button => button.addEventListener('click', async () => {
+      try {
+        await api(`/api/sessions/${button.dataset.sid}`, { method: 'DELETE' });
+        toast('Session revoked.');
+        renderSecuritySection();
+      } catch (error) { toast(error.message); }
+    }));
+    container.querySelector('#passwordForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const status = form.querySelector('#passwordStatus');
+      status.textContent = 'Updating…';
+      try {
+        await api('/api/auth/password', { method: 'POST', body: JSON.stringify({ currentPassword: form.currentPassword.value, nextPassword: form.nextPassword.value }) });
+        form.reset();
+        status.textContent = 'Password updated. Other devices have been signed out.';
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  } catch (error) {
+    container.innerHTML = `<p class="chat-error" role="alert">Could not load security settings: ${escapeHTML(error.message)}</p>`;
+  }
 }
 
 async function openLibrary() {
@@ -1298,6 +1532,8 @@ async function openLab() {
 async function openSettings() {
   showModal(`<span class="modal-kicker">SETTINGS</span><h2 id="modalTitle">Reader preferences</h2><div class="chat-form"><label>Theme<select id="themeSetting"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label><button class="modal-secondary" id="saveSettings">Save preferences</button><button class="modal-secondary" id="deleteAccount">Delete account and private data</button></div>`, 'simple-dialog');
   document.querySelector('#themeSetting').value = localStorage.getItem('margin-theme') || 'system';
+  modalBody.insertAdjacentHTML('beforeend', '<div id="securitySection" class="security-section"></div>');
+  renderSecuritySection();
   document.querySelector('#saveSettings').addEventListener('click', () => {
     const value = document.querySelector('#themeSetting').value;
     localStorage.setItem('margin-theme', value);
@@ -1322,6 +1558,7 @@ async function openNavigation(view) {
   if (view === 'research') await openResearch();
   if (view === 'lab') await openLab();
   if (view === 'settings') await openSettings();
+  if (view === 'insights') await openInsights();
   document.querySelector('#sidebar').classList.remove('mobile-open');
 }
 
@@ -1445,7 +1682,8 @@ document.addEventListener('selectionchange', () => {
 });
 
 document.addEventListener('mouseup', (e) => {
-  if (e.target.closest('#readerDocument')) {
+  // Events can target the document itself (no closest()), so guard the element check.
+  if (e.target instanceof Element && e.target.closest('#readerDocument')) {
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) {
       const range = selection.getRangeAt(0);
